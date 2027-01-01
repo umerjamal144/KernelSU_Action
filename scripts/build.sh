@@ -318,8 +318,15 @@ build_kernel() {
 		return 0
 	fi
 
-	info "make -j${jobs} CC=${cc} ${MAKE_ARGS[*]}"
-	make -j"$jobs" CC="$cc" "${MAKE_ARGS[@]}" \
+	# Build the exact image we package instead of the default 'all' target.
+	# On kernels with CONFIG_BUILD_ARM64_DT_OVERLAY=y, 'all' also builds every
+	# DTB/DTBO for all device variants; those are not part of the AnyKernel3
+	# package and one unrelated variant's DTBO can fail dtc. The stock Pixel 5
+	# boot.img payload is plain Image.lz4 (no appended FDT), so targeting
+	# ${KERNEL_IMAGE_NAME} builds just what is needed.
+	local build_target=${KERNEL_IMAGE_NAME:?KERNEL_IMAGE_NAME must be set}
+	info "make -j${jobs} CC=${cc} ${MAKE_ARGS[*]} ${build_target}"
+	make -j"$jobs" CC="$cc" "${MAKE_ARGS[@]}" "${build_target}" \
 		|| die "kernel build failed"
 
 	if $ccache_active; then
