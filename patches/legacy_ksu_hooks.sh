@@ -121,6 +121,45 @@ extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *fla
 	ksu_handle_stat(&dfd, &filename, &flag);\
 	#endif' fs/stat.c
         fi
+
+        # --- Android 17 init.rc single-read fix (KernelSU-Next #1732) -------
+        # On Android 17 init reads /system/etc/init/hw/init.rc in one
+        # read_iter() sized by fstat(). The stock append logic waits for an
+        # EOF read that never comes, so ksud post-fs-data / modules never run
+        # even though su works. KernelSU-Next legacy already ships
+        # ksu_handle_newfstat_ret / ksu_handle_fstat64_ret which inflate the
+        # reported st_size by the injected rc length; wire them into the
+        # syscalls here (manual-hook builds only; kprobe builds use the
+        # fstat kretprobe instead).
+        if grep -q '^SYSCALL_DEFINE2(newfstat,' fs/stat.c && \
+           ! grep -q 'ksu_handle_newfstat_ret(&' fs/stat.c; then
+            _sed_i '/^SYSCALL_DEFINE2(newfstat,/i\
+#ifdef CONFIG_KSU\
+extern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);\
+#if defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_COMPAT_STAT64)\
+extern void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_ptr);\
+#endif\
+#endif' fs/stat.c
+            _sed_i '/^SYSCALL_DEFINE2(newfstat,/,/^}/ { /return error;/i\
+	#ifdef CONFIG_KSU\
+	if (!error)\
+		ksu_handle_newfstat_ret(\&fd, \&statbuf);\
+	#endif
+}' fs/stat.c
+            echo "KernelSU hooks: wired newfstat init.rc size spoof"
+        else
+            echo "KernelSU hooks: newfstat spoof already present or newfstat not found"
+        fi
+        if grep -q '^SYSCALL_DEFINE2(fstat64,' fs/stat.c && \
+           ! grep -q 'ksu_handle_fstat64_ret(&' fs/stat.c; then
+            _sed_i '/^SYSCALL_DEFINE2(fstat64,/,/^}/ { /return error;/i\
+	#ifdef CONFIG_KSU\
+	if (!error)\
+		ksu_handle_fstat64_ret(\&fd, \&statbuf);\
+	#endif
+}' fs/stat.c
+            echo "KernelSU hooks: wired fstat64 init.rc size spoof"
+        fi
         ;;
 
     # drivers/input changes
