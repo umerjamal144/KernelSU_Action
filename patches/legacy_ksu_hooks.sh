@@ -19,6 +19,7 @@ patch_files=(
     fs/open.c
     fs/read_write.c
     fs/stat.c
+    kernel/reboot.c
     drivers/input/input.c
 )
 
@@ -160,6 +161,26 @@ extern void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **sta
 }' fs/stat.c
             echo "KernelSU hooks: wired fstat64 init.rc size spoof"
         fi
+        ;;
+
+    # kernel/ changes
+    ## reboot.c
+    # KernelSU-Next legacy's Kbuild checks kernel/reboot.c for this hook when
+    # CONFIG_KSU_MANUAL_HOOK=y, and the manager uses a reboot() supercall with
+    # KernelSU magic numbers to obtain the driver fd. It must run before the
+    # CAP_SYS_BOOT check (the fd-install request may come from the manager).
+    kernel/reboot.c)
+        _sed_i '/^SYSCALL_DEFINE4(reboot,/i\
+#ifdef CONFIG_KSU\
+extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd,\
+				  void __user **arg);\
+#endif' kernel/reboot.c
+        _sed_i '/^SYSCALL_DEFINE4(reboot,/,/^}/ { /int ret = 0;/a\
+	#ifdef CONFIG_KSU\
+	ksu_handle_sys_reboot(magic1, magic2, cmd, \&arg);\
+	#endif
+}' kernel/reboot.c
+        echo "KernelSU hooks: wired sys_reboot supercall"
         ;;
 
     # drivers/input changes
