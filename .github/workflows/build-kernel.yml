@@ -333,6 +333,12 @@ jobs:
           for f in artifacts/*/Image* artifacts/*/zImage* artifacts/*/bzImage artifacts/*/vmlinux artifacts/*/boot.img artifacts/*/dtbo.img artifacts/meta-*/SHA256SUMS artifacts/meta-*/build-manifest.json artifacts/meta-*/defconfig.diff; do
             [ -f "$f" ] && cp "$f" release/
           done
+          # The AnyKernel3 artifact is repacked here, so its hash in the
+          # pre-repack meta/SHA256SUMS would no longer match the release asset.
+          # Recompute SHA256SUMS from the final release files instead.
+          if ls release/AnyKernel3*.zip release/Image* >/dev/null 2>&1; then
+            ( cd release && sha256sum AnyKernel3*.zip Image* > SHA256SUMS )
+          fi
           ls -la release/
 
       - name: Create release
