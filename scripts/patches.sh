@@ -338,7 +338,7 @@ int path_umount(struct path *path, int flags)
 
 	/* we mustn't call path_put() as that would clear mnt_expiry_mark */
 	dput(path->dentry);
-	mntput_noexpire(mnt);
+	mntput_no_expire(mnt);
 	return ret;
 }
 
@@ -370,12 +370,22 @@ EOF
 import sys
 p = sys.argv[1]
 txt = open(p, 'r', encoding='utf-8').read()
-decl = 'extern int path_umount(struct path *path, int flags);\n'
-idx = txt.rfind('#endif')
-if idx != -1:
-    txt = txt[:idx] + decl + txt[idx:]
+decl = 'int path_umount(struct path *path, int flags);\n'
+lines = txt.splitlines(keepends=True)
+# Only treat a trailing outer include-guard '#endif' as the insertion point.
+# Older headers (e.g. 4.19 fs/internal.h) have internal #endif blocks earlier
+# in the file and no include guard; putting the prototype before one of those
+# would hide it behind the wrong CONFIG symbol.
+last = len(lines)
+while last > 0 and not lines[last - 1].strip():
+    last -= 1
+if last > 0 and lines[last - 1].lstrip().startswith('#endif'):
+    lines.insert(last - 1, decl)
+    txt = ''.join(lines)
 else:
-    txt = txt + '\n' + decl
+    if txt and not txt.endswith('\n'):
+        txt += '\n'
+    txt += decl
 open(p, 'w', encoding='utf-8').write(txt)
 PY
 		ok "declared path_umount() prototype in fs/internal.h"
