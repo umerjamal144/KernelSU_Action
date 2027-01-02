@@ -63,11 +63,80 @@ susfs_next_legacy() {
 	}
 }
 
+# Apply a SUSFS bundle stored in this repository. This is used for device-
+# specific forward ports where the upstream susfs4ksu branch does not contain
+# the required vendor-tree fixes. The bundle contains the provider files and a
+# combined kernel callsite patch; unlike upstream mode there is no GitLab clone
+# and no separate KSU-side SUSFS patch because the selected KSU fork bundles
+# its SUSFS integration.
+susfs_apply_local() {
+	local kver=$1
+	local dir=${SUSFS_LOCAL_DIR:-patches/susfs}
+	local patch=${SUSFS_LOCAL_PATCH:-}
+	local sv
+
+	case "$dir" in
+		/*) ;;
+		*) dir="${REPO_ROOT}/${dir}" ;;
+	esac
+
+	group "Applying local SUSFS bundle (${dir#${REPO_ROOT}/})"
+
+	[ -d "$dir" ] || die "local SUSFS directory not found: $dir"
+	[ -f "$dir/fs/susfs.c" ] || die "local SUSFS bundle missing fs/susfs.c"
+	[ -f "$dir/include/linux/susfs.h" ] || die "local SUSFS bundle missing include/linux/susfs.h"
+	[ -f "$dir/include/linux/susfs_def.h" ] || die "local SUSFS bundle missing include/linux/susfs_def.h"
+
+	if ! susfs_is_bundled; then
+		die "SUSFS_MODE=local requires a KernelSU tree that already bundles SUSFS Kconfig/integration.
+       The selected variant/ref did not expose CONFIG_KSU_SUSFS; use SUSFS_MODE=upstream for a modular KSU."
+	fi
+
+	if [ -z "$patch" ]; then
+		patch=$(find "$dir" -maxdepth 1 -type f -name '50_add_susfs_in_kernel*.patch' | sort | head -n1)
+	else
+		case "$patch" in
+			/*) ;;
+			*) patch="${REPO_ROOT}/${patch}" ;;
+		esac
+	fi
+	[ -n "$patch" ] && [ -f "$patch" ] \
+		|| die "no local SUSFS kernel patch found in $dir (want 50_add_susfs_in_kernel*.patch)"
+
+	sv=$(sed -nE 's/.*SUSFS_VERSION[[:space:]]+"([^"]+)".*/\1/p' \
+		"$dir/include/linux/susfs.h" | head -n1)
+
+	info "copying local SUSFS provider files"
+	install -Dm644 "$dir/fs/susfs.c" "$KERNEL_DIR/fs/susfs.c" \
+		|| die "failed to copy fs/susfs.c"
+	install -Dm644 "$dir/include/linux/susfs.h" "$KERNEL_DIR/include/linux/susfs.h" \
+		|| die "failed to copy include/linux/susfs.h"
+	install -Dm644 "$dir/include/linux/susfs_def.h" "$KERNEL_DIR/include/linux/susfs_def.h" \
+		|| die "failed to copy include/linux/susfs_def.h"
+
+	# The combined patch includes all syscall/VFS/SELinux hooks and fs/Makefile.
+	# Apply it after path_umount, exactly as the validated scratch tree was built.
+	try_kernel_patch "$patch" \
+		|| die "local SUSFS kernel patch did not apply cleanly: ${patch##*/}"
+
+	export_env SUSFS_VERSION "${sv:-unknown}"
+	export_env SUSFS_BRANCH_RESOLVED "local:${dir##*/}"
+	export_env SUSFS_LOCAL_HOOKS_PATCHED "true"
+	ok "local SUSFS ${sv:-?} applied with integrated manual hooks"
+	summary "| SUSFS | \`${sv:-unknown}\` (local bundle \`${dir##*/}\`, integrated hooks) |"
+	endgroup
+}
+
 susfs_apply() {
 	local repo=${SUSFS_REPO:-https://gitlab.com/simonpunk/susfs4ksu.git}
 	local branch=${SUSFS_BRANCH:-auto}
 	local kver
 	kver=$(kernel_version "$KERNEL_DIR") || die "cannot read kernel version from ${KERNEL_DIR}/Makefile"
+
+	if [ "${SUSFS_MODE:-upstream}" = "local" ]; then
+		susfs_apply_local "$kver"
+		return 0
+	fi
 
 	group "Applying SUSFS"
 
@@ -406,6 +475,42 @@ sukisu_patch_dir() {
 		git_clone_ref "$SUKISU_PATCH_REPO" "" "$dir"
 	fi
 	printf '%s' "$dir"
+}
+
+# SukiSU-Nova's builtin branch is developed mainly on 5.10+ GKI trees. This
+# repository carries a small, reviewable compatibility queue for vendor 4.19
+# kernels. The patch paths are rooted at the KernelSU clone (kernel/...).
+sukisu_compat_apply() {
+	local variant=${KSU_VARIANT:-none}
+	case "$variant" in
+		sukisu-nova | sukisu-ultra) ;;
+		*) return 0 ;;
+	esac
+
+	local kver
+	kver=$(kernel_version "$KERNEL_DIR") || die "cannot read kernel version"
+	if ver_ge "$kver" "5.10"; then
+		info "kernel ${kver} is >= 5.10; skipping SukiSU 4.19 compatibility queue"
+		return 0
+	fi
+
+	local patch=${SUKISU_COMPAT_PATCH:-patches/sukisu/4.19-compat.patch}
+	case "$patch" in
+		/*) ;;
+		*) patch="${REPO_ROOT}/${patch}" ;;
+	esac
+	[ -f "$patch" ] || die "SukiSU compatibility patch not found: $patch"
+
+	local ksu_dir="${KERNEL_DIR}/${KSU_DIR:-KernelSU}"
+	[ -d "$ksu_dir" ] || die "KernelSU directory not found for compatibility patch: $ksu_dir"
+
+	group "Applying SukiSU ${kver} compatibility patch"
+	if ( cd "$ksu_dir" && apply_patch "$patch" 1 ); then
+		ok "SukiSU compatibility patch applied"
+	else
+		die "failed to apply SukiSU compatibility patch: ${patch##*/}"
+	fi
+	endgroup
 }
 
 # hide_stuff removes the most obvious KernelSU fingerprints from the build.
@@ -808,23 +913,134 @@ custom_patches_apply() {
 # ======================================================================== KPM
 
 # SukiSU-Nova's Kernel Patch Module support needs a post-link step: the
-# patch_linux tool rewrites the built Image and emits oImage.
+# patch_linux is an x86-64 wrapper around KernelPatch's kptools. Despite the
+# argv handling in some documentation, the checked-in main.cpp ignores argv and
+# hardcodes input "Image" / output "oImage" in the current directory. The Pixel
+# build produces Image.lz4, so stage the decompressed raw Image, patch it, then
+# rebuild the exact kernel LZ4 format used by scripts/Makefile.lib:
+#   lz4 -12 --favor-decSpeed + a 4-byte little-endian uncompressed-size footer.
 kpm_patch_image() {
 	local image=$1
-	group "Applying KPM (patch_linux)"
-	local dir tool
+	group "Applying KPM (KernelPatch/patch_linux)"
+
+	[ "$(uname -m)" = "x86_64" ] \
+		|| die "patch_linux is x86-64-only; run ENABLE_KPM=true on a GitHub x86_64 runner (current: $(uname -m))"
+
+	local dir tool kptools kpimg work log raw patched list_log
 	dir=$(sukisu_patch_dir)
 	tool="${dir}/kpm/patch_linux"
+	kptools="${dir}/kpm/kptools-linux"
+	kpimg="${dir}/kpm/kpimg"
 	[ -f "$tool" ] || die "kpm/patch_linux not found in ${SUKISU_PATCH_REPO}"
-	chmod +x "$tool"
-	( cd "$(dirname "$image")" && "$tool" "$(basename "$image")" ) \
-		|| die "patch_linux failed"
-	local out
-	out="$(dirname "$image")/oImage"
-	[ -f "$out" ] || die "patch_linux did not produce oImage"
-	mv -f "$out" "$image"
-	ok "KPM applied to $(basename "$image")"
-	summary "| KPM | applied |"
+	[ -f "$kptools" ] || die "kpm/kptools-linux not found in ${SUKISU_PATCH_REPO}"
+	[ -f "$kpimg" ] || die "kpm/kpimg not found in ${SUKISU_PATCH_REPO}"
+	chmod +x "$tool" "$kptools"
+
+	work="${WORKSPACE}/kpm-work"
+	log="${WORKSPACE}/diagnostics/kpm-patch_linux.log"
+	list_log="${WORKSPACE}/diagnostics/kpm-list.log"
+	mkdir -p "$work" "${WORKSPACE}/diagnostics"
+	rm -f "$work/Image" "$work/oImage" "$work/Image.lz4.payload" "$work/recovered"
+
+	case "$image" in
+		*.lz4)
+			info "decompressing $(basename "$image") and removing kernel size footer"
+			raw="$work/Image"
+			python3 - "$image" "$work/Image.lz4.stripped" <<'PY'
+import struct, sys
+src, dst = sys.argv[1], sys.argv[2]
+data = open(src, 'rb').read()
+if len(data) <= 4:
+    raise SystemExit('Image.lz4 is too small to contain a size footer')
+footer_size = struct.unpack('<I', data[-4:])[0]
+open(dst, 'wb').write(data[:-4])
+print(f'kernel LZ4 footer reports {footer_size} uncompressed bytes')
+PY
+			lz4 -d -f "$work/Image.lz4.stripped" "$raw" \
+				|| die "failed to decompress ${image} with lz4"
+			;;
+		Image | */Image)
+			raw="$image"
+			;;
+		*)
+			die "KPM post-processing currently supports raw Image or Image.lz4, got ${image}"
+			;;
+	esac
+
+	[ -s "$raw" ] || die "raw kernel Image is empty after decompression"
+	cp -f "$raw" "$work/Image"
+	local before after
+	before=$(sha256_file "$work/Image")
+
+	# The wrapper does not reliably propagate kptools' exit status, so success
+	# is judged from oImage plus an independent kptools --list validation.
+	set +e
+	( cd "$work" && ./patch_linux ) >"$log" 2>&1
+	local wrapper_rc=$?
+	set -e
+	info "patch_linux wrapper exit code: ${wrapper_rc}; log: ${log#${WORKSPACE}/}"
+	sed -n '1,80p' "$log" 2>/dev/null || true
+
+	patched="$work/oImage"
+	[ -s "$patched" ] || { cat "$log" >&2 || true; die "patch_linux did not produce a non-empty oImage"; }
+	after=$(sha256_file "$patched")
+	[ "$before" != "$after" ] || die "KernelPatch output is identical to the input Image; patching did not happen"
+
+	info "validating patched Image with kptools --list"
+	set +e
+	"$kptools" --list --image "$patched" >"$list_log" 2>&1
+	local list_rc=$?
+	set -e
+	sed -n '1,120p' "$list_log" 2>/dev/null || true
+	[ "$list_rc" -eq 0 ] || { cat "$list_log" >&2 || true; die "kptools --list rejected the patched Image"; }
+	grep -qiE 'kernelpatch|kpm|kpimg|patch|superkey' "$list_log" \
+		|| die "kptools --list produced no recognizable KernelPatch metadata"
+
+	# Independent dry validation that kptools can consume the supplied kpimg
+	# and patch the same raw kernel. The release artifact remains the output
+	# of the exact patch_linux wrapper requested for this build.
+	"$kptools" --patch --image "$work/Image" --kpimg "$kpimg" --out "$work/Image.kptools-check" \
+		> "${WORKSPACE}/diagnostics/kpm-kptools-patch.log" 2>&1 \
+		|| die "independent kptools patch validation failed (see diagnostics/kpm-kptools-patch.log)"
+	cmp -s "$work/Image" "$work/Image.kptools-check" \
+		&& die "independent kptools validation output unexpectedly matches input"
+
+	case "$image" in
+		*.lz4)
+			info "recompressing patched Image to kernel Image.lz4 format"
+			local payload="$work/Image.lz4.payload"
+			( cd "$work" && cat oImage | lz4 -12 --favor-decSpeed stdin stdout ) >"$payload" \
+				|| die "lz4 recompression failed"
+			python3 - "$patched" "$payload" <<'PY'
+import os, struct, sys
+raw, payload = sys.argv[1], sys.argv[2]
+size = os.path.getsize(raw)
+with open(payload, 'ab') as f:
+    f.write(struct.pack('<I', size))
+print(f'appended kernel LZ4 size footer: {size} bytes')
+PY
+			# Verify the exact artifact we are about to ship decompresses back
+			# to the exact patched raw Image.
+			python3 - "$payload" "$work/verify.stripped" <<'PY'
+import sys
+data = open(sys.argv[1], 'rb').read()
+open(sys.argv[2], 'wb').write(data[:-4])
+PY
+			lz4 -d -f "$work/verify.stripped" "$work/verify.raw" \
+				|| die "verification decompression of recompressed Image.lz4 failed"
+			cmp -s "$patched" "$work/verify.raw" \
+				|| die "recompressed Image.lz4 does not contain the patched Image"
+
+			cp -f "$image" "${WORKSPACE}/diagnostics/$(basename "$image").pre-kpm" 2>/dev/null || true
+			mv -f "$payload" "$image"
+			;;
+		*)
+			mv -f "$patched" "$image"
+			;;
+	esac
+
+	ok "KPM/KernelPatch applied and validated: $(basename "$image") ($(du -h "$image" | cut -f1))"
+	summary "| KPM | KernelPatch applied via x86_64 \`patch_linux\`, kptools list/round-trip verified |"
 	endgroup
 }
 
@@ -834,6 +1050,7 @@ if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
 	case "${1:-all}" in
 		susfs)        susfs_apply ;;
 		path_umount)  path_umount_apply ;;
+		sukisu_compat) sukisu_compat_apply ;;
 		hide_stuff)   hide_stuff_apply ;;
 		hooks)        hooks_patch_apply ;;
 		bbg)              bbg_apply ;;
@@ -842,19 +1059,29 @@ if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
 		custom_post)      custom_patches_apply post ;;
 		kpm)              kpm_patch_image "$2" ;;
 		all)
+			local local_susfs_with_hooks=false
+			if is_true "${ENABLE_SUSFS:-false}" &&
+			   [ "${SUSFS_MODE:-upstream}" = "local" ]; then
+				local_susfs_with_hooks=true
+			fi
+
 			custom_patches_apply pre
+			sukisu_compat_apply
 
 			# Order matters and this is the tested one (4.19 + SukiSU builtin
-			# + SUSFS 1.5.5, no rejects):
-			#   path_umount and the hook patches both key off textual anchors
-			#   in files that SUSFS later rewrites, so they go first.
+			# + SUSFS 2.4 local bundle, no rejects):
+			#   path_umount keys off a textual anchor in fs/namespace.c that
+			#   the SUSFS patch also rewrites, so it goes first. The local
+			#   SUSFS combined patch already contains the manual syscall/VFS
+			#   hooks; running hooks_patch_apply too would duplicate them.
 			if is_true "${ENABLE_PATH_UMOUNT:-false}"; then path_umount_apply; fi
 
 			# Driven by the *resolved* hook mode, not the raw setting, so that
 			# KSU_HOOK_MODE=auto on a pre-GKI kernel still gets its hooks
 			# patched in rather than only getting the Kconfig symbol set.
 			if [ "${KSU_VARIANT:-none}" != "none" ] &&
-			   [ "${KSU_HOOK_MODE_RESOLVED:-}" = "manual" ]; then
+			   [ "${KSU_HOOK_MODE_RESOLVED:-}" = "manual" ] &&
+			   ! $local_susfs_with_hooks; then
 				hooks_patch_apply
 			fi
 

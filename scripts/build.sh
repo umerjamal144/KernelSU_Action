@@ -158,10 +158,54 @@ verify_effective_config() {
 	fi
 	if is_true "${ENABLE_SUSFS:-false}"; then
 		_req CONFIG_KSU_SUSFS "ENABLE_SUSFS=true"
+
+		# Verify every boolean SUSFS symbol declared by the installed KSU
+		# tree survived olddefconfig. A patch can apply while a dependency
+		# silently drops half the feature set.
+		local susfs_kconfig="${KERNEL_DIR}/${KSU_DIR:-KernelSU}/kernel/Kconfig"
+		if [ -f "$susfs_kconfig" ]; then
+			local susfs_sym
+			while IFS= read -r susfs_sym; do
+				[ -n "$susfs_sym" ] || continue
+				# These two are deliberately disabled by susfs_defconfig()
+				# for compatibility when an older KSU tree declares them.
+				case "$susfs_sym" in
+					KSU_SUSFS_SUS_SU | KSU_SUSFS_SUS_OVERLAYFS) continue ;;
+				esac
+				_req "CONFIG_${susfs_sym}" "SUSFS option declared in Kconfig"
+			done < <(awk '
+				/^[[:space:]]*config[[:space:]]+KSU_SUSFS[A-Z0-9_]*[[:space:]]*$/ {
+					sym=$2; pending=1; next
+				}
+				pending && /^[[:space:]]*(bool|tristate|def_bool|def_tristate)([[:space:]]|$)/ {
+					print sym; pending=0
+				}
+				/^[[:space:]]*(menuconfig|config|menu|endmenu|choice|endchoice|if|endif|source)([[:space:]]|$)/ {
+					if ($1 != "config") pending=0
+				}
+			' "$susfs_kconfig")
+		fi
 	fi
 	if is_true "${ENABLE_KPM:-false}"; then
 		_req CONFIG_KPM "ENABLE_KPM=true"
 		_req CONFIG_KALLSYMS_ALL "ENABLE_KPM=true"
+	fi
+
+	# Manual-hook verification is source-aware: current SukiSU builtin has no
+	# separate KSU_MANUAL_HOOK Kconfig symbol because its non-GKI callsites are
+	# always compiled under CONFIG_KSU. Older/fork trees do declare the symbol.
+	if [ "${KSU_VARIANT:-none}" != "none" ] &&
+	   [ "${KSU_HOOK_MODE_RESOLVED:-}" = "manual" ]; then
+		local hook_kconfig="${KERNEL_DIR}/${KSU_DIR:-KernelSU}/kernel/Kconfig"
+		if grep -qE '^[[:space:]]*config[[:space:]]+KSU_MANUAL_HOOK([[:space:]]|$)' "$hook_kconfig" 2>/dev/null; then
+			_req CONFIG_KSU_MANUAL_HOOK "KSU_HOOK_MODE=manual"
+		else
+			info "KSU tree has no KSU_MANUAL_HOOK symbol; manual callsites are unconditional in this variant"
+		fi
+		if kconf_is_enabled "$dotconfig" CONFIG_KSU_KPROBES_HOOK; then
+			warn "CONFIG_KSU_KPROBES_HOOK=y in effective .config despite manual hook mode"
+			failures=$((failures + 1))
+		fi
 	fi
 	if is_true "${ENABLE_BBG:-false}"; then
 		_req CONFIG_BBG "ENABLE_BBG=true"

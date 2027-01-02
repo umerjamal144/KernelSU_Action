@@ -59,9 +59,13 @@ declare -A DEFAULTS=(
 
 	# Patches & Security
 	[ENABLE_SUSFS]="false"
+	[SUSFS_MODE]="upstream"
 	[SUSFS_REPO]="https://gitlab.com/simonpunk/susfs4ksu.git"
 	[SUSFS_BRANCH]="auto"
+	[SUSFS_LOCAL_DIR]="patches/susfs"
+	[SUSFS_LOCAL_PATCH]=""
 	[SUSFS_DISABLE_LOG]="false"
+	[SUKISU_COMPAT_PATCH]="patches/sukisu/4.19-compat.patch"
 	[ENABLE_PATH_UMOUNT]="false"
 	[ENABLE_HIDE_STUFF]="false"
 	[ENABLE_KPM]="false"
@@ -288,6 +292,23 @@ validate() {
 		auto | kprobes | manual | tracepoint | syscall | none) ;;
 		*) _err "unknown KSU_HOOK_MODE '${CFG[KSU_HOOK_MODE]}'" ;;
 	esac
+
+	case "${CFG[SUSFS_MODE]}" in
+		upstream | local) ;;
+		*) _err "unknown SUSFS_MODE '${CFG[SUSFS_MODE]}' (want upstream or local)" ;;
+	esac
+
+	if is_true "${CFG[ENABLE_SUSFS]}" && [ "${CFG[SUSFS_MODE]}" = "local" ]; then
+		local_susfs_dir=${CFG[SUSFS_LOCAL_DIR]}
+		case "$local_susfs_dir" in
+			/*) ;;
+			*) local_susfs_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/${local_susfs_dir}" ;;
+		esac
+		[ -d "$local_susfs_dir" ] || _err "SUSFS_MODE=local but SUSFS_LOCAL_DIR '${CFG[SUSFS_LOCAL_DIR]}' does not exist"
+		[ -f "$local_susfs_dir/fs/susfs.c" ] || _err "local SUSFS bundle is missing fs/susfs.c"
+		[ -f "$local_susfs_dir/include/linux/susfs.h" ] || _err "local SUSFS bundle is missing include/linux/susfs.h"
+		[ -f "$local_susfs_dir/include/linux/susfs_def.h" ] || _err "local SUSFS bundle is missing include/linux/susfs_def.h"
+	fi
 
 	if { [ -n "${CFG[KSU_EXPECTED_SIZE]}" ] && [ -z "${CFG[KSU_EXPECTED_HASH]}" ]; } || \
 	   { [ -z "${CFG[KSU_EXPECTED_SIZE]}" ] && [ -n "${CFG[KSU_EXPECTED_HASH]}" ]; }; then

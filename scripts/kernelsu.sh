@@ -202,11 +202,14 @@ ksu_install() {
 	head_sha=$(git -C "$ksu_dir" rev-parse --short HEAD)
 	head_desc=$(git -C "$ksu_dir" describe --tags --always 2>/dev/null || echo "$head_sha")
 	if [ -n "$ref" ]; then
-		local want
+		# setup.sh swallows `git checkout` failures and leaves the clone on its
+		# default branch. Resolve the requested ref inside the clone and compare
+		# it unconditionally; an unresolvable requested SHA/ref is also fatal.
+		local want actual
+		actual=$(git -C "$ksu_dir" rev-parse HEAD)
 		want=$(git -C "$ksu_dir" rev-parse --verify --quiet "$ref^{commit}" 2>/dev/null || true)
-		if [ -n "$want" ] && [ "$want" != "$(git -C "$ksu_dir" rev-parse HEAD)" ]; then
-			die "${name} is checked out at ${head_desc}, not the requested ref '${ref}'"
-		fi
+		[ -n "$want" ] || die "${name} setup finished, but requested ref '${ref}' cannot be resolved in ${ksu_dir}"
+		[ "$want" = "$actual" ] || die "${name} is checked out at ${head_desc} (${actual}), not requested ref '${ref}' (${want})"
 	fi
 	ok "${name} installed at ${head_desc} (${head_sha})"
 
@@ -295,7 +298,12 @@ ksu_hook_configs() {
 	manual)
 		case "$variant" in
 			kernelsu-next | sukisu-nova | sukisu-ultra)
-				kconf_enable "$defconfig" CONFIG_KSU_MANUAL_HOOK
+				# Current SukiSU builtin may make non-GKI callsites unconditional
+				# and therefore have no KSU_MANUAL_HOOK symbol. Only write symbols
+				# that the checked-out Kconfig actually declares.
+				if _ksu_kconfig_declares "KSU_MANUAL_HOOK"; then
+					kconf_enable "$defconfig" CONFIG_KSU_MANUAL_HOOK
+				fi
 				if _ksu_kconfig_declares "KSU_KPROBES_HOOK"; then
 					kconf_disable "$defconfig" CONFIG_KSU_KPROBES_HOOK
 				fi
